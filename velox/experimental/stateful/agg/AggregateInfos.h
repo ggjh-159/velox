@@ -30,17 +30,20 @@ namespace facebook::velox::stateful {
 /// mask channel with its BOOLEAN check, the intermediate type, a
 /// cross-check that the declared output column carries exactly the
 /// signature-bound result type, and the function instances (single step:
-/// raw input in, final values out). Supported shapes are the plain ones -
-/// field or constant arguments, an optional column mask, no distinct, no
-/// sorting keys. Shared by the aggregation operators: group aggregation
-/// today, window aggregation later. 'numLeadingColumns' is the number of
-/// output channels ahead of the first aggregate's output (the key columns
-/// for group aggregation, keys and window columns for window aggregation).
+/// raw input in, final values out). Supported shapes use field or constant
+/// arguments, an optional column mask, and no sorting keys. Single-argument
+/// DISTINCT calls are wrapped in the stateful DISTINCT decorator;
+/// 'needRetraction' is forwarded to that decorator's inner-capability check.
+/// Shared by the aggregation operators: group aggregation today, window
+/// aggregation later. 'numLeadingColumns' is the number of output channels
+/// ahead of the first aggregate's output (the key columns for group
+/// aggregation, keys and window columns for window aggregation).
 std::vector<exec::AggregateInfo> makeAggregateInfos(
     const std::vector<core::AggregationNode::Aggregate>& aggregates,
     const RowTypePtr& inputType,
     const RowTypePtr& outputType,
     column_index_t numLeadingColumns,
+    bool needRetraction,
     const core::QueryConfig& queryConfig,
     memory::MemoryPool* pool);
 

@@ -19,6 +19,10 @@
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/PlanFragment.h"
@@ -36,6 +40,7 @@
 #include "velox/experimental/stateful/agg/RetractableAggregate.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
 #include "velox/experimental/stateful/state/heap/HashMapStateBackend.h"
+#include "velox/experimental/stateful/tests/ByteKeyedStateBackend.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/functions/lib/aggregates/SimpleNumericAggregate.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
@@ -422,6 +427,33 @@ class CaptureTarget : public StatefulOperator {
   std::vector<StreamElementPtr> records_;
 };
 
+class ByteStateBackendForTest : public StateBackend {
+ public:
+  explicit ByteStateBackendForTest(
+      std::shared_ptr<const KeyedStateBackendParameters> parameters)
+      : StateBackend(std::move(parameters)) {}
+
+  std::string getName() const override {
+    return "ByteStateBackendForTest";
+  }
+
+  folly::dynamic serialize() const override {
+    return nullptr;
+  }
+
+ protected:
+  std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
+      const StateKeySpec& spec,
+      memory::MemoryPool* pool) const override {
+    return std::make_unique<ByteKeyedStateBackend>(
+        spec.keyTypes(),
+        parameters_->getMaxParallelism(),
+        parameters_->getStartKeyGroup(),
+        parameters_->getNumKeyGroups(),
+        pool);
+  }
+};
+
 class GroupAggregatorTest : public exec::test::OperatorTestBase {
  protected:
   void SetUp() override {
@@ -481,11 +513,18 @@ class GroupAggregatorTest : public exec::test::OperatorTestBase {
     return aggregate;
   }
 
-  core::AggregationNode::Aggregate countOfC() {
+  core::AggregationNode::Aggregate countOfC(
+      const TypePtr& inputType = BIGINT()) {
     core::AggregationNode::Aggregate aggregate;
     aggregate.call = std::make_shared<core::CallTypedExpr>(
-        BIGINT(), std::vector<core::TypedExprPtr>{fieldC()}, "count");
-    aggregate.rawInputTypes = {BIGINT()};
+        BIGINT(), std::vector<core::TypedExprPtr>{fieldC(inputType)}, "count");
+    aggregate.rawInputTypes = {inputType};
+    return aggregate;
+  }
+
+  core::AggregationNode::Aggregate asDistinct(
+      core::AggregationNode::Aggregate aggregate) {
+    aggregate.distinct = true;
     return aggregate;
   }
 
@@ -561,6 +600,16 @@ class GroupAggregatorTest : public exec::test::OperatorTestBase {
         outputType);
   }
 
+  std::shared_ptr<const GroupAggregationNode> makeDistinctCountNode(
+      const TypePtr& inputType) {
+    return makeNode(
+        {asDistinct(countOfC(inputType))},
+        ROW({"k", "cnt"}, {BIGINT(), BIGINT()}),
+        /*generateUpdateBefore=*/true,
+        /*needRetraction=*/true,
+        ROW({"k", "c"}, {BIGINT(), inputType}));
+  }
+
   // Drives one batch the way StatefulOperator::pushOutput drives a target:
   // addInput stashes it, advance processes and emits it.
   void processBatch(GroupAggregator& aggregator, StreamElementPtr record) {
@@ -586,9 +635,21 @@ class GroupAggregatorTest : public exec::test::OperatorTestBase {
   // An append-only record (no rowKind column).
   StreamElementPtr appendOnlyRecord(
       const std::vector<int64_t>& k,
-      const std::vector<int64_t>& c) {
+      const VectorPtr& c) {
     return std::make_shared<StreamRecord>(
-        "group-agg", makeRowVector({"k", "c"}, {bigints(k), bigints(c)}));
+        "group-agg", makeRowVector({"k", "c"}, {bigints(k), c}));
+  }
+
+  StreamElementPtr appendOnlyRecord(
+      const std::vector<int64_t>& k,
+      const std::vector<int64_t>& c) {
+    return appendOnlyRecord(k, bigints(c));
+  }
+
+  StreamElementPtr appendOnlyRecord(
+      const std::vector<int64_t>& k,
+      std::initializer_list<int64_t> c) {
+    return appendOnlyRecord(k, std::vector<int64_t>(c));
   }
 
   // An INSERT-only record carrying an explicit rowKind column.
@@ -603,7 +664,7 @@ class GroupAggregatorTest : public exec::test::OperatorTestBase {
 
   StreamElementPtr recordWithKinds(
       const std::vector<int64_t>& k,
-      const std::vector<int64_t>& c,
+      const VectorPtr& c,
       const std::vector<RowKind>& kinds) {
     std::vector<int8_t> rawKinds;
     rawKinds.reserve(kinds.size());
@@ -612,8 +673,22 @@ class GroupAggregatorTest : public exec::test::OperatorTestBase {
     }
     return std::make_shared<StreamRecord>(
         "group-agg",
-        makeRowVector({"k", "c"}, {bigints(k), bigints(c)}),
+        makeRowVector({"k", "c"}, {bigints(k), c}),
         makeFlatVector<int8_t>(rawKinds));
+  }
+
+  StreamElementPtr recordWithKinds(
+      const std::vector<int64_t>& k,
+      const std::vector<int64_t>& c,
+      const std::vector<RowKind>& kinds) {
+    return recordWithKinds(k, bigints(c), kinds);
+  }
+
+  StreamElementPtr recordWithKinds(
+      const std::vector<int64_t>& k,
+      std::initializer_list<int64_t> c,
+      const std::vector<RowKind>& kinds) {
+    return recordWithKinds(k, std::vector<int64_t>(c), kinds);
   }
 
   // ROW<k BIGINT, c BIGINT, f BOOLEAN> input for masked aggregation.
@@ -659,8 +734,18 @@ class GroupAggregatorTest : public exec::test::OperatorTestBase {
     }
   }
 
-  core::TypedExprPtr fieldC() {
-    return std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c");
+  void assertChangelog(
+      const CaptureTarget& capture,
+      const std::vector<RowKind>& kinds,
+      const RowVectorPtr& expected) {
+    ASSERT_EQ(capture.records().size(), 1);
+    auto actual = recordAt(capture, 0);
+    assertRowKinds(actual, kinds);
+    facebook::velox::test::assertEqualVectors(expected, actual->record());
+  }
+
+  core::TypedExprPtr fieldC(const TypePtr& inputType = BIGINT()) {
+    return std::make_shared<core::FieldAccessTypedExpr>(inputType, "c");
   }
 
   // Operator pool names are keyed by plan node id, so every operator a test
@@ -678,15 +763,31 @@ class GroupAggregatorTest : public exec::test::OperatorTestBase {
     return makeFlatVector<int64_t>(values);
   }
 
+  VectorPtr nullableBigints(const std::vector<std::optional<int64_t>>& values) {
+    return makeNullableFlatVector<int64_t>(values);
+  }
+
   VectorPtr doubles(const std::vector<double>& values) {
     return makeFlatVector<double>(values);
+  }
+
+  float realFromBits(uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+  }
+
+  double doubleFromBits(uint64_t bits) {
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
   }
 
   std::shared_ptr<folly::CPUThreadPoolExecutor> executor_;
   std::shared_ptr<exec::Task> task_;
   std::shared_ptr<exec::Driver> driver_;
   std::unique_ptr<exec::DriverCtx> driverCtx_;
-  std::unique_ptr<HashMapStateBackend> taskBackend_;
+  std::unique_ptr<StateBackend> taskBackend_;
 };
 
 // The full changelog protocol over three batches: +I for first appearances,
@@ -1771,6 +1872,835 @@ TEST_F(GroupAggregatorTest, testSnapshotRestoreThroughTaskCheckpoint) {
       bigints({17, 18, 5, 6}), record->record()->childAt(1));
   ASSERT_EQ(nullptr, taskB->next(retCode));
   ASSERT_EQ(1, retCode);
+}
+
+TEST_F(GroupAggregatorTest, testDistinctAggregatesDeduplicateAppendOnlyInput) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(countOfC()), asDistinct(sumOfC()), asDistinct(avgOfC())},
+          ROW({"k", "cnt", "s", "a"}, {BIGINT(), BIGINT(), BIGINT(), DOUBLE()}),
+          /*generateUpdateBefore=*/true),
+      std::move(capture));
+
+  processBatch(
+      *aggregator,
+      appendOnlyRecord(
+          {1, 1, 1, 1, 2, 2},
+          nullableBigints({10, 10, 20, std::nullopt, 10, 10})));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT, RowKind::INSERT},
+      makeRowVector(
+          {"k", "cnt", "s", "a"},
+          {bigints({1, 2}),
+           bigints({2, 1}),
+           bigints({30, 10}),
+           doubles({15.0, 10.0})}));
+  capturePtr->clear();
+
+  processBatch(
+      *aggregator,
+      appendOnlyRecord({1, 2}, nullableBigints({std::nullopt, std::nullopt})));
+  EXPECT_TRUE(capturePtr->records().empty());
+
+  processBatch(
+      *aggregator,
+      appendOnlyRecord(
+          {1, 1, 1, 1, 2, 3},
+          nullableBigints({10, 20, 30, std::nullopt, 10, 10})));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER, RowKind::INSERT},
+      makeRowVector(
+          {"k", "cnt", "s", "a"},
+          {bigints({1, 1, 3}),
+           bigints({2, 3, 1}),
+           bigints({30, 60, 10}),
+           doubles({15.0, 20.0, 10.0})}));
+}
+
+TEST_F(GroupAggregatorTest, testMixedDistinctAndNonDistinctAggregates) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {sumOfC(), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true),
+      std::move(capture));
+
+  processBatch(*aggregator, appendOnlyRecord({1, 1, 2}, {10, 10, 10}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT, RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 2}), bigints({20, 10}), bigints({1, 1})}));
+  capturePtr->clear();
+
+  processBatch(*aggregator, appendOnlyRecord({1}, {10}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({20, 30}), bigints({1, 1})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctRetractionTracksValueMultiplicity) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(capture));
+
+  processBatch(*aggregator, appendOnlyRecord({1, 1, 1}, {10, 10, 20}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({30}), bigints({2})}));
+  capturePtr->clear();
+
+  processBatch(*aggregator, recordWithKinds({1}, {10}, {RowKind::DELETE}));
+  EXPECT_TRUE(capturePtr->records().empty());
+
+  processBatch(*aggregator, recordWithKinds({1}, {10}, {RowKind::DELETE}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({30, 20}), bigints({2, 1})}));
+  capturePtr->clear();
+
+  processBatch(*aggregator, appendOnlyRecord({1}, {10}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({20, 30}), bigints({1, 2})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctNewKeyPureRetractClearsState) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(capture));
+
+  processBatch(
+      *aggregator,
+      recordWithKinds({1, 1}, {10, 10}, {RowKind::DELETE, RowKind::DELETE}));
+  EXPECT_TRUE(capturePtr->records().empty());
+
+  processBatch(*aggregator, appendOnlyRecord({1}, {10}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({10}), bigints({1})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctOverRetractionRequiresCompensation) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(capture));
+
+  processBatch(*aggregator, appendOnlyRecord({1, 1, 1}, {10, 20, 20}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({30}), bigints({2})}));
+  capturePtr->clear();
+
+  processBatch(
+      *aggregator,
+      recordWithKinds({1, 1}, {10, 10}, {RowKind::DELETE, RowKind::DELETE}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({30, 20}), bigints({2, 1})}));
+  capturePtr->clear();
+
+  processBatch(*aggregator, appendOnlyRecord({1}, {10}));
+  EXPECT_TRUE(capturePtr->records().empty());
+
+  processBatch(*aggregator, appendOnlyRecord({1}, {10}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({20, 30}), bigints({1, 2})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctLastRawRowDeleteClearsState) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(capture));
+
+  processBatch(*aggregator, appendOnlyRecord({1, 1}, {10, 20}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({30}), bigints({2})}));
+  capturePtr->clear();
+
+  processBatch(
+      *aggregator,
+      recordWithKinds({1, 1}, {10, 20}, {RowKind::DELETE, RowKind::DELETE}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::DELETE},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({30}), bigints({2})}));
+  capturePtr->clear();
+
+  processBatch(*aggregator, appendOnlyRecord({1}, {10}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({10}), bigints({1})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctNullOnlyRowsMaintainGroupLifecycle) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(countOfC())},
+          ROW({"k", "cnt"}, {BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(capture));
+
+  processBatch(
+      *aggregator,
+      appendOnlyRecord({1, 1}, nullableBigints({std::nullopt, std::nullopt})));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT},
+      makeRowVector({"k", "cnt"}, {bigints({1}), bigints({0})}));
+  capturePtr->clear();
+
+  processBatch(
+      *aggregator, appendOnlyRecord({1}, nullableBigints({std::nullopt})));
+  EXPECT_TRUE(capturePtr->records().empty());
+
+  processBatch(
+      *aggregator,
+      recordWithKinds({1}, nullableBigints({std::nullopt}), {RowKind::DELETE}));
+  EXPECT_TRUE(capturePtr->records().empty());
+
+  processBatch(
+      *aggregator,
+      recordWithKinds(
+          {1, 1},
+          nullableBigints({std::nullopt, std::nullopt}),
+          {RowKind::DELETE, RowKind::DELETE}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::DELETE},
+      makeRowVector({"k", "cnt"}, {bigints({1}), bigints({0})}));
+  capturePtr->clear();
+
+  processBatch(*aggregator, appendOnlyRecord({1}, {10}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT},
+      makeRowVector({"k", "cnt"}, {bigints({1}), bigints({1})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctConstantArgument) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(sumOfConstant())},
+          ROW({"k", "s"}, {BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true),
+      std::move(capture));
+
+  processBatch(*aggregator, appendOnlyRecord({1, 1, 1, 2}, {1, 2, 3, 4}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT, RowKind::INSERT},
+      makeRowVector({"k", "s"}, {bigints({1, 2}), bigints({10, 10})}));
+  capturePtr->clear();
+
+  processBatch(*aggregator, appendOnlyRecord({1, 1}, {5, 6}));
+  EXPECT_TRUE(capturePtr->records().empty());
+}
+
+TEST_F(GroupAggregatorTest, testDistinctMaskFiltersAccumulation) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {asDistinct(sumOfCMasked())},
+          ROW({"k", "s"}, {BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/false,
+          ROW({"k", "c", "f"}, {BIGINT(), BIGINT(), BOOLEAN()})),
+      std::move(capture));
+
+  processBatch(
+      *aggregator, maskedRecord({1, 1, 2}, {10, 10, 5}, {true, false, false}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::INSERT, RowKind::INSERT},
+      makeRowVector(
+          {"k", "s"}, {bigints({1, 2}), nullableBigints({10, std::nullopt})}));
+  capturePtr->clear();
+
+  processBatch(
+      *aggregator, maskedRecord({1, 1, 2}, {10, 20, 5}, {true, false, true}));
+  assertChangelog(
+      *capturePtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s"}, {bigints({2, 2}), nullableBigints({std::nullopt, 5})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctSnapshotRestorePreservesMultiplicity) {
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureAPtr = captureA.get();
+  auto aggregatorA = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(captureA));
+  processBatch(*aggregatorA, appendOnlyRecord({1, 1, 1}, {10, 10, 20}));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({30}), bigints({2})}));
+  captureAPtr->clear();
+
+  const auto bytes = aggregatorA->ownedKeyedStateBackend()->snapshotBytes();
+
+  processBatch(*aggregatorA, appendOnlyRecord({1}, {10}));
+  EXPECT_TRUE(captureAPtr->records().empty());
+  processBatch(*aggregatorA, appendOnlyRecord({1}, {30}));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({30, 60}), bigints({2, 3})}));
+
+  auto captureB =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureBPtr = captureB.get();
+  auto aggregatorB = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(captureB));
+  aggregatorB->ownedKeyedStateBackend()->restoreBytes(bytes);
+
+  processBatch(*aggregatorB, recordWithKinds({1}, {10}, {RowKind::DELETE}));
+  EXPECT_TRUE(captureBPtr->records().empty());
+  processBatch(*aggregatorB, recordWithKinds({1}, {10}, {RowKind::DELETE}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({30, 20}), bigints({2, 1})}));
+}
+
+TEST_F(
+    GroupAggregatorTest,
+    testDistinctByteBackendCommitMaterializeAndRestore) {
+  taskBackend_ = std::make_unique<ByteStateBackendForTest>(
+      std::make_shared<const KeyedStateBackendParameters>(
+          StateBackendType::HEAP,
+          "job",
+          "group-agg",
+          /*maxParallelism=*/8,
+          /*startKeyGroup=*/0,
+          /*numKeyGroups=*/8));
+
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureAPtr = captureA.get();
+  auto aggregatorA = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(captureA));
+
+  processBatch(*aggregatorA, appendOnlyRecord({1, 1, 1}, {10, 10, 20}));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::INSERT},
+      makeRowVector(
+          {"k", "s", "cnt"}, {bigints({1}), bigints({30}), bigints({2})}));
+  captureAPtr->clear();
+
+  // Commit dropped the first batch's row handles. Materialize both composite
+  // intermediates; duplicate 20 changes only raw rows 3 -> 4.
+  processBatch(*aggregatorA, appendOnlyRecord({1}, {20}));
+  EXPECT_TRUE(captureAPtr->records().empty());
+
+  const auto bytes = aggregatorA->ownedKeyedStateBackend()->snapshotBytes();
+  aggregatorA.reset();
+
+  auto captureB =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureBPtr = captureB.get();
+  auto aggregatorB = makeAggregator(
+      makeNode(
+          {asDistinct(retractableSumOfC()), asDistinct(countOfC())},
+          ROW({"k", "s", "cnt"}, {BIGINT(), BIGINT(), BIGINT()}),
+          /*generateUpdateBefore=*/true,
+          /*needRetraction=*/true),
+      std::move(captureB));
+  aggregatorB->ownedKeyedStateBackend()->restoreBytes(bytes);
+
+  // Fresh materialization restores 10 twice and raw rows 4; 2 -> 1 is silent.
+  processBatch(*aggregatorB, recordWithKinds({1}, {10}, {RowKind::DELETE}));
+  EXPECT_TRUE(captureBPtr->records().empty());
+
+  // The next batch materializes again; 1 -> 0 retracts inner sum/count.
+  processBatch(*aggregatorB, recordWithKinds({1}, {10}, {RowKind::DELETE}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({30, 20}), bigints({2, 1})}));
+  captureBPtr->clear();
+
+  // Another fresh materialization: reinserting 10 activates it exactly once.
+  processBatch(*aggregatorB, appendOnlyRecord({1}, {10}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector(
+          {"k", "s", "cnt"},
+          {bigints({1, 1}), bigints({20, 30}), bigints({1, 2})}));
+}
+
+TEST_F(
+    GroupAggregatorTest,
+    testDistinctRealCanonicalizesNanAndSeparatesSignedZero) {
+  const auto nanA = realFromBits(0x7fc00001U);
+  const auto nanB = realFromBits(0x7fc12345U);
+  const auto nanC = realFromBits(0x7fc00002U);
+  const auto nanD = realFromBits(0x7fc00003U);
+  const auto positiveZero = realFromBits(0x00000000U);
+  const auto negativeZero = realFromBits(0x80000000U);
+
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureAPtr = captureA.get();
+  auto aggregatorA =
+      makeAggregator(makeDistinctCountNode(REAL()), std::move(captureA));
+
+  // Raw rows 0 -> 5: NaN payloads share one key and signed zeros do not.
+  processBatch(
+      *aggregatorA,
+      appendOnlyRecord(
+          {1, 1, 1, 1, 1},
+          makeFlatVector<float>(std::vector<float>{
+              nanA, nanB, positiveZero, negativeZero, negativeZero})));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::INSERT},
+      makeRowVector({"k", "cnt"}, {bigints({1}), bigints({3})}));
+  captureAPtr->clear();
+
+  // Raw rows 5 -> 2: both NaN copies and +0 disappear; two -0 rows remain.
+  processBatch(
+      *aggregatorA,
+      recordWithKinds(
+          {1, 1, 1},
+          makeFlatVector<float>(std::vector<float>{nanC, nanD, positiveZero}),
+          {RowKind::DELETE, RowKind::DELETE, RowKind::DELETE}));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({3, 1})}));
+  captureAPtr->clear();
+
+  // Raw rows 2 -> 1: +0 goes 0 -> -1, so the distinct count stays at 1.
+  processBatch(
+      *aggregatorA,
+      recordWithKinds(
+          {1},
+          makeFlatVector<float>(std::vector<float>{positiveZero}),
+          {RowKind::DELETE}));
+  EXPECT_TRUE(captureAPtr->records().empty());
+
+  const auto bytes = aggregatorA->ownedKeyedStateBackend()->snapshotBytes();
+  aggregatorA.reset();
+
+  auto captureB =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureBPtr = captureB.get();
+  auto aggregatorB =
+      makeAggregator(makeDistinctCountNode(REAL()), std::move(captureB));
+  aggregatorB->ownedKeyedStateBackend()->restoreBytes(bytes);
+
+  // Restored raw rows 1 -> 2: +0 goes -1 -> 0 without driving inner count.
+  processBatch(
+      *aggregatorB,
+      appendOnlyRecord(
+          {1}, makeFlatVector<float>(std::vector<float>{positiveZero})));
+  EXPECT_TRUE(captureBPtr->records().empty());
+
+  // Raw rows 2 -> 3: the second +0 insertion activates it again.
+  processBatch(
+      *aggregatorB,
+      appendOnlyRecord(
+          {1}, makeFlatVector<float>(std::vector<float>{positiveZero})));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({1, 2})}));
+  captureBPtr->clear();
+
+  // Raw rows 3 -> 0: RecordCounter drives -D with the pre-batch count.
+  processBatch(
+      *aggregatorB,
+      recordWithKinds(
+          {1, 1, 1},
+          makeFlatVector<float>(
+              std::vector<float>{negativeZero, negativeZero, positiveZero}),
+          {RowKind::DELETE, RowKind::DELETE, RowKind::DELETE}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::DELETE},
+      makeRowVector({"k", "cnt"}, {bigints({1}), bigints({2})}));
+}
+
+TEST_F(
+    GroupAggregatorTest,
+    testDistinctDoubleCanonicalizesNanAndSeparatesSignedZeroAfterRestore) {
+  const auto nanA = doubleFromBits(0x7ff8000000000001ULL);
+  const auto nanB = doubleFromBits(0x7ff8000000000002ULL);
+  const auto nanC = doubleFromBits(0x7ff8000000000003ULL);
+  const auto nanD = doubleFromBits(0x7ff8000000000004ULL);
+  const auto positiveZero = doubleFromBits(0x0000000000000000ULL);
+  const auto negativeZero = doubleFromBits(0x8000000000000000ULL);
+
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureAPtr = captureA.get();
+  auto aggregatorA =
+      makeAggregator(makeDistinctCountNode(DOUBLE()), std::move(captureA));
+
+  // Raw rows 0 -> 4: two NaNs canonicalize, while +0 and -0 stay separate.
+  processBatch(
+      *aggregatorA,
+      appendOnlyRecord(
+          {1, 1, 1, 1},
+          makeFlatVector<double>(
+              std::vector<double>{nanA, nanB, positiveZero, negativeZero})));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::INSERT},
+      makeRowVector({"k", "cnt"}, {bigints({1}), bigints({3})}));
+  captureAPtr->clear();
+
+  const auto bytes = aggregatorA->ownedKeyedStateBackend()->snapshotBytes();
+  aggregatorA.reset();
+
+  auto captureB =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureBPtr = captureB.get();
+  auto aggregatorB =
+      makeAggregator(makeDistinctCountNode(DOUBLE()), std::move(captureB));
+  aggregatorB->ownedKeyedStateBackend()->restoreBytes(bytes);
+
+  // Raw rows 4 -> 2: unseen NaN payloads retract the restored canonical key.
+  processBatch(
+      *aggregatorB,
+      recordWithKinds(
+          {1, 1},
+          makeFlatVector<double>(std::vector<double>{nanC, nanD}),
+          {RowKind::DELETE, RowKind::DELETE}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({3, 2})}));
+  captureBPtr->clear();
+
+  // Raw rows 2 -> 4: duplicate zeros leave the restored distinct count intact.
+  processBatch(
+      *aggregatorB,
+      appendOnlyRecord(
+          {1, 1},
+          makeFlatVector<double>(
+              std::vector<double>{positiveZero, negativeZero})));
+  EXPECT_TRUE(captureBPtr->records().empty());
+
+  // Raw rows 4 -> 2: only the second +0 retraction drives inner count 2 -> 1.
+  processBatch(
+      *aggregatorB,
+      recordWithKinds(
+          {1, 1},
+          makeFlatVector<double>(
+              std::vector<double>{positiveZero, positiveZero}),
+          {RowKind::DELETE, RowKind::DELETE}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({2, 1})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctVarcharOwnsLongKeysAcrossRestore) {
+  const std::string alpha(128, 'a');
+  const std::string beta(160, 'b');
+  const std::string gamma(192, 'c');
+
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureAPtr = captureA.get();
+  auto aggregatorA =
+      makeAggregator(makeDistinctCountNode(VARCHAR()), std::move(captureA));
+
+  // Raw rows 0 -> 2. Each input vector is released after its batch.
+  processBatch(
+      *aggregatorA,
+      appendOnlyRecord(
+          {1, 1},
+          makeFlatVector<std::string>(std::vector<std::string>{alpha, beta})));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::INSERT},
+      makeRowVector({"k", "cnt"}, {bigints({1}), bigints({2})}));
+  captureAPtr->clear();
+
+  // Raw rows 2 -> 4: equal contents in new buffers are duplicates.
+  processBatch(
+      *aggregatorA,
+      appendOnlyRecord(
+          {1, 1},
+          makeFlatVector<std::string>(std::vector<std::string>{
+              std::string(alpha), std::string(beta)})));
+  EXPECT_TRUE(captureAPtr->records().empty());
+
+  // Raw rows 4 -> 3: the first gamma retraction creates a negative key.
+  processBatch(
+      *aggregatorA,
+      recordWithKinds(
+          {1},
+          makeFlatVector<std::string>(std::vector<std::string>{gamma}),
+          {RowKind::DELETE}));
+  EXPECT_TRUE(captureAPtr->records().empty());
+
+  const auto bytes = aggregatorA->ownedKeyedStateBackend()->snapshotBytes();
+  aggregatorA.reset();
+
+  auto captureB =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureBPtr = captureB.get();
+  auto aggregatorB =
+      makeAggregator(makeDistinctCountNode(VARCHAR()), std::move(captureB));
+  aggregatorB->ownedKeyedStateBackend()->restoreBytes(bytes);
+
+  // Restored raw rows 3 -> 2: alpha 2 -> 1 does not change the inner count.
+  processBatch(
+      *aggregatorB,
+      recordWithKinds(
+          {1},
+          makeFlatVector<std::string>(
+              std::vector<std::string>{std::string(alpha)}),
+          {RowKind::DELETE}));
+  EXPECT_TRUE(captureBPtr->records().empty());
+
+  // Raw rows 2 -> 1: a new alpha buffer retracts the last restored copy.
+  processBatch(
+      *aggregatorB,
+      recordWithKinds(
+          {1},
+          makeFlatVector<std::string>(
+              std::vector<std::string>{std::string(alpha)}),
+          {RowKind::DELETE}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({2, 1})}));
+  captureBPtr->clear();
+
+  // Raw rows 1 -> 2: one gamma insert only compensates its restored debt.
+  processBatch(
+      *aggregatorB,
+      appendOnlyRecord(
+          {1},
+          makeFlatVector<std::string>(
+              std::vector<std::string>{std::string(gamma)})));
+  EXPECT_TRUE(captureBPtr->records().empty());
+
+  // Raw rows 2 -> 3: the next gamma buffer activates the owned restored key.
+  processBatch(
+      *aggregatorB,
+      appendOnlyRecord(
+          {1},
+          makeFlatVector<std::string>(
+              std::vector<std::string>{std::string(gamma)})));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({1, 2})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctDecimal20UsesInt128KeysAcrossRestore) {
+  const auto decimalType = DECIMAL(20, 2);
+  const int128_t valueA = (int128_t(1) << 66) + 123;
+  const int128_t valueB = (int128_t(1) << 65) + 123;
+
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureAPtr = captureA.get();
+  auto aggregatorA =
+      makeAggregator(makeDistinctCountNode(decimalType), std::move(captureA));
+
+  // Key 1 raw rows 0 -> 3, key 2 raw rows 0 -> 1; low bits alone would collide.
+  processBatch(
+      *aggregatorA,
+      appendOnlyRecord(
+          {1, 1, 1, 2},
+          makeFlatVector<int128_t>(
+              std::vector<int128_t>{valueA, valueA, valueB, valueA},
+              decimalType)));
+  assertChangelog(
+      *captureAPtr,
+      {RowKind::INSERT, RowKind::INSERT},
+      makeRowVector({"k", "cnt"}, {bigints({1, 2}), bigints({2, 1})}));
+  captureAPtr->clear();
+
+  const auto bytes = aggregatorA->ownedKeyedStateBackend()->snapshotBytes();
+  aggregatorA.reset();
+
+  auto captureB =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* captureBPtr = captureB.get();
+  auto aggregatorB =
+      makeAggregator(makeDistinctCountNode(decimalType), std::move(captureB));
+  aggregatorB->ownedKeyedStateBackend()->restoreBytes(bytes);
+
+  // Key 1 raw rows 3 -> 2: valueA 2 -> 1 leaves both distinct keys active.
+  processBatch(
+      *aggregatorB,
+      recordWithKinds(
+          {1},
+          makeFlatVector<int128_t>(std::vector<int128_t>{valueA}, decimalType),
+          {RowKind::DELETE}));
+  EXPECT_TRUE(captureBPtr->records().empty());
+
+  // Key 1 raw rows 2 -> 1: valueA 1 -> 0 updates only key 1.
+  processBatch(
+      *aggregatorB,
+      recordWithKinds(
+          {1},
+          makeFlatVector<int128_t>(std::vector<int128_t>{valueA}, decimalType),
+          {RowKind::DELETE}));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({2, 1})}));
+  captureBPtr->clear();
+
+  // Key 1 raw rows 1 -> 2: reinsertion exercises the restored aligned state.
+  processBatch(
+      *aggregatorB,
+      appendOnlyRecord(
+          {1},
+          makeFlatVector<int128_t>(
+              std::vector<int128_t>{valueA}, decimalType)));
+  assertChangelog(
+      *captureBPtr,
+      {RowKind::UPDATE_BEFORE, RowKind::UPDATE_AFTER},
+      makeRowVector({"k", "cnt"}, {bigints({1, 1}), bigints({1, 2})}));
+}
+
+TEST_F(GroupAggregatorTest, testDistinctRejectsZeroAndMultipleArguments) {
+  VELOX_ASSERT_THROW(
+      makeAggregator(
+          makeNode(
+              {asDistinct(countStar())},
+              ROW({"k", "cnt"}, {BIGINT(), BIGINT()}),
+              /*generateUpdateBefore=*/true),
+          std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId())),
+      "Stateful DISTINCT requires exactly one argument");
+
+  const auto mapType = MAP(BIGINT(), BIGINT());
+  core::AggregationNode::Aggregate mapAgg;
+  mapAgg.call = std::make_shared<core::CallTypedExpr>(
+      mapType, std::vector<core::TypedExprPtr>{fieldC(), fieldC()}, "map_agg");
+  mapAgg.rawInputTypes = {BIGINT(), BIGINT()};
+  VELOX_ASSERT_THROW(
+      makeAggregator(
+          makeNode(
+              {asDistinct(mapAgg)},
+              ROW({"k", "m"}, {BIGINT(), mapType}),
+              /*generateUpdateBefore=*/true),
+          std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId())),
+      "Stateful DISTINCT requires exactly one argument");
+}
+
+TEST_F(
+    GroupAggregatorTest,
+    testDistinctNeedRetractionRequiresRetractableInner) {
+  VELOX_ASSERT_THROW(
+      makeAggregator(
+          makeNode(
+              {asDistinct(sumOfC())},
+              ROW({"k", "s"}, {BIGINT(), BIGINT()}),
+              /*generateUpdateBefore=*/true,
+              /*needRetraction=*/true),
+          std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId())),
+      "DISTINCT retraction requires a retractable inner aggregate");
 }
 
 // Global aggregation without a key: an empty key set declares global state

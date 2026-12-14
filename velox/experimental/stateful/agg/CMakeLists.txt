@@ -12,4 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-velox_add_library(velox_stateful_agg OBJECT AggregateInfos.cpp GroupAggregator.cpp)
+velox_add_library(
+  velox_stateful_agg
+  OBJECT
+  AggregateInfos.cpp
+  DistinctAggregate.cpp
+  GroupAggregator.cpp)

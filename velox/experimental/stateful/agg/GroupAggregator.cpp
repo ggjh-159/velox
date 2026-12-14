@@ -131,6 +131,7 @@ void GroupAggregator::initialize() {
       handler.inputType(),
       handler.outputType(),
       numKeys_,
+      needRetraction_,
       op()->operatorCtx()->driverCtx()->queryConfig(),
       memoryPool());
 
