@@ -21,6 +21,7 @@ add_executable(
   HashFunctionsTest.cpp
   IntervalArithmeticTest.cpp
   LogicalFunctionsTest.cpp
+  MinMaxAggregationTest.cpp
   StringFunctionsTest.cpp
   TemporalFunctionsTest.cpp
   ToDateTest.cpp
@@ -33,12 +34,16 @@ add_test(velox_functions_flinksql_test velox_functions_flinksql_test)
 target_link_libraries(
   velox_functions_flinksql_test
   velox_functions_flink
+  velox_functions_flink_aggregates
+  velox_functions_aggregates_test_lib
   velox_functions_test_lib
+  velox_hive_connector
   velox_vector_test_lib
   velox_exec_test_lib
   velox_exec
   velox_common_base
   fmt::fmt
+  gflags::gflags
   GTest::gtest
   GTest::gtest_main
   GTest::gmock)
