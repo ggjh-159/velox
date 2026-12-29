@@ -17,6 +17,7 @@
 
 #include "velox/core/Expressions.h"
 #include "velox/exec/Aggregate.h"
+#include "velox/experimental/stateful/agg/DistinctAggregate.h"
 #include "velox/expression/FunctionSignature.h"
 #include "velox/expression/SignatureBinder.h"
 
@@ -56,6 +57,7 @@ std::vector<exec::AggregateInfo> makeAggregateInfos(
     const RowTypePtr& inputType,
     const RowTypePtr& outputType,
     column_index_t numLeadingColumns,
+    bool needRetraction,
     const core::QueryConfig& queryConfig,
     memory::MemoryPool* pool) {
   std::vector<exec::AggregateInfo> infos;
@@ -94,11 +96,13 @@ std::vector<exec::AggregateInfo> makeAggregateInfos(
     VELOX_CHECK(
         aggregate.sortingKeys.empty(),
         "Sorted aggregates are not supported yet");
-    VELOX_CHECK(
-        !aggregate.distinct, "Distinct aggregates are not supported yet");
+    // The standard batch planner handles its own DISTINCT step. This stateful
+    // path has already received the logical call, so the decorator owns the
+    // de-duplication and AggregateInfo must not request another one.
     info.distinct = false;
-    info.intermediateType = exec::Aggregate::intermediateType(
+    const auto innerIntermediateType = exec::Aggregate::intermediateType(
         aggregate.call->name(), aggregate.rawInputTypes);
+    info.intermediateType = innerIntermediateType;
     // The declared output column must carry exactly the type the
     // function's signature produces; a mismatch would otherwise surface
     // later at value extraction without naming the function.
@@ -116,8 +120,25 @@ std::vector<exec::AggregateInfo> makeAggregateInfos(
         aggregate.call->name(),
         core::AggregationNode::Step::kSingle,
         aggregate.rawInputTypes,
-        outputType->childAt(numLeadingColumns + i),
+        declaredResult,
         queryConfig);
+    if (aggregate.distinct) {
+      VELOX_USER_CHECK_EQ(
+          aggregate.rawInputTypes.size(),
+          1,
+          "Stateful DISTINCT requires exactly one argument: {}",
+          aggregate.call->toString());
+      // rawInputTypes is also correct for constants; kConstantChannel must
+      // never be used to look up the input schema.
+      const auto& distinctInputType = aggregate.rawInputTypes[0];
+      info.intermediateType =
+          distinctIntermediateType(distinctInputType, innerIntermediateType);
+      info.function = createDistinctAggregate(
+          std::move(info.function),
+          distinctInputType,
+          innerIntermediateType,
+          needRetraction);
+    }
     info.output = numLeadingColumns + i;
     infos.emplace_back(std::move(info));
   }

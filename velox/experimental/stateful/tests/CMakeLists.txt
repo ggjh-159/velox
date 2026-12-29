@@ -265,7 +265,15 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main)
 
-add_executable(velox_stateful_group_aggregator_test GroupAggregatorTest.cpp)
+add_executable(velox_stateful_group_aggregator_test GroupAggregatorTest.cpp
+                                                    DistinctAggregateTest.cpp)
+
+if(VELOX_ENABLE_FLINK_FUNCTIONS)
+  target_compile_definitions(velox_stateful_group_aggregator_test
+                             PRIVATE VELOX_TEST_FLINK_DISTINCT)
+  target_link_libraries(velox_stateful_group_aggregator_test
+                        velox_functions_flink_aggregates)
+endif()
 
 add_test(velox_stateful_group_aggregator_test
          velox_stateful_group_aggregator_test)
